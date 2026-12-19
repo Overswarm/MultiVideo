@@ -18,7 +18,7 @@
       <section class="panel">
         <h2>Add videos</h2>
         <div id="dropZone" class="drop-zone">
-          <p>Drag &amp; drop video files here</p>
+          <p>Drag &amp; drop video files or a folder</p>
           <p class="muted">or</p>
           <div class="btn-row">
             <button id="pickFilesBtn" class="btn">Choose files…</button>
@@ -28,6 +28,22 @@
         <div class="url-row">
           <input id="urlInput" type="text" placeholder="Paste YouTube / Twitch URL" />
           <button id="addUrlBtn" class="btn">Add</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Random from folder</h2>
+        <p class="muted small">Fills the layout with random videos from a folder. When one ends, another takes its place.</p>
+        <div class="btn-row">
+          <button id="pickFolderBtn" class="btn">Choose folder…</button>
+          <button id="folderResumeBtn" class="btn btn-subtle" hidden></button>
+        </div>
+        <label class="lbl folder-opt"><input id="folderRecursive" type="checkbox" checked /> Include subfolders</label>
+        <input id="folderInput" type="file" webkitdirectory multiple hidden />
+        <p id="folderStatus" class="folder-status small"></p>
+        <div id="folderActions" class="btn-row" hidden>
+          <button id="folderShuffleBtn" class="btn" title="Deal a fresh random set (R)">&#x1F500; Shuffle all</button>
+          <button id="folderStopBtn" class="btn btn-subtle">Stop</button>
         </div>
       </section>
 
@@ -56,9 +72,9 @@
       <section class="panel">
         <h2>About</h2>
         <p class="muted small">
-          Tip: for the best experience serve this folder over
-          <code>localhost</code> (e.g. <code>python -m http.server</code>)
-          so file handles and Twitch embeds work.
+          Local files and folders work by simply opening <code>index.html</code>.
+          YouTube and Twitch embeds need the page served over
+          <code>http(s)</code> (<code>start.bat</code>, or a hosted copy).
         </p>
       </section>
     </aside>
@@ -106,13 +122,13 @@
 
       <div id="emptyState" class="empty-state">
         <h2>No videos loaded</h2>
-        <p>Drop files into the sidebar, or paste a YouTube / Twitch URL.</p>
+        <p>Drop files or a folder anywhere, choose a folder for random playback, or paste a YouTube / Twitch URL.</p>
       </div>
     </main>
   </div>
 
   <div id="toastStack" class="toast-stack"></div>
 
-  <script src="app.js" type="module"></script>
+  <script src="app.js"></script>
 </body>
 </html>

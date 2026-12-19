@@ -1,3 +1,5 @@
+'use strict';
+
 // ================================================================
 // MultiVideo — app.js
 // ================================================================
@@ -33,6 +35,7 @@ const state = {
   isFullscreen: false,
   allMuted: true,
   allPlaying: true,
+  folder: null,   // { name, pool, deck, bad, dirHandle, recursive } when folder mode is on
 };
 
 // -- DOM references ---------------------------------------------------
@@ -75,6 +78,14 @@ function cacheDom() {
   dom.importPresetsBtn = $('#importPresetsBtn');
   dom.importFileInput  = $('#importFileInput');
   dom.toastStack       = $('#toastStack');
+  dom.pickFolderBtn    = $('#pickFolderBtn');
+  dom.folderInput      = $('#folderInput');
+  dom.folderRecursive  = $('#folderRecursive');
+  dom.folderStatus     = $('#folderStatus');
+  dom.folderActions    = $('#folderActions');
+  dom.folderShuffleBtn = $('#folderShuffleBtn');
+  dom.folderStopBtn    = $('#folderStopBtn');
+  dom.folderResumeBtn  = $('#folderResumeBtn');
 }
 
 // -- Utilities --------------------------------------------------------
@@ -92,6 +103,21 @@ function toast(msg, type = 'info', duration = 3000) {
 }
 
 const hasFSA = typeof window.showOpenFilePicker === 'function';
+const hasDirPicker = typeof window.showDirectoryPicker === 'function';
+const VIDEO_EXT_RE = /\.(mp4|webm|ogg|ogv|mov|mkv|avi|m4v|wmv)$/i;
+
+function isVideoFile(file) {
+  return (file.type && file.type.startsWith('video/')) || VIDEO_EXT_RE.test(file.name);
+}
+
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
 
 // -- Time parsing -----------------------------------------------------
 
@@ -246,7 +272,7 @@ async function dbGet(storeName, key) {
 
 // -- Video item management --------------------------------------------
 
-function addVideoItem(item) {
+function makeVideoItem(item) {
   const videoItem = {
     id: uid(),
     type: item.type,
@@ -259,12 +285,28 @@ function addVideoItem(item) {
     url: item.url || null,
     originalUrl: item.originalUrl || null,
     startTime: item.startTime || 0,
+    fromFolder: !!item.fromFolder,
+    folderEntry: item.folderEntry || null,
+    initialMuted: item.initialMuted !== undefined ? item.initialMuted : true,
   };
   if (videoItem.file) {
     videoItem.objectUrl = URL.createObjectURL(videoItem.file);
   }
+  return videoItem;
+}
+
+function disposeVideoItem(item) {
+  const player = state.players.get(item.id);
+  if (player) { player.destroy(); state.players.delete(item.id); }
+  if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
+}
+
+function addVideoItem(item) {
+  const videoItem = makeVideoItem(item);
   state.videos.push(videoItem);
   updateUI();
+  // A manually added video takes a slot away from the random-folder fill
+  if (state.folder) queueFolderSync();
   return videoItem;
 }
 
@@ -272,14 +314,11 @@ function removeVideoItem(id) {
   const idx = state.videos.findIndex(v => v.id === id);
   if (idx < 0) return;
   const item = state.videos[idx];
-  const player = state.players.get(id);
-  if (player) { player.destroy(); state.players.delete(id); }
-  if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
+  disposeVideoItem(item);
   state.videos.splice(idx, 1);
-  if (state.rotationOffset >= state.videos.length && state.videos.length > 0) {
-    state.rotationOffset = 0;
-  }
+  if (state.rotationOffset >= state.videos.length) state.rotationOffset = 0;
   updateUI();
+  if (state.folder) queueFolderSync();   // refill the freed slot
   if (state.autoCycle.enabled) startAutoCycle();
 }
 
@@ -292,13 +331,13 @@ function moveVideoItem(id, direction) {
 }
 
 function clearAllVideos() {
+  state.folder = null;
+  for (const item of state.videos) disposeVideoItem(item);
   for (const [, player] of state.players) player.destroy();
   state.players.clear();
-  for (const item of state.videos) {
-    if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
-  }
   state.videos = [];
   state.rotationOffset = 0;
+  renderFolderStatus();
   updateUI();
 }
 
@@ -338,8 +377,7 @@ async function pickFiles() {
 }
 
 function handleDrop(files) {
-  const videoExts = /\.(mp4|webm|ogg|mov|mkv|avi|m4v|wmv)$/i;
-  const videoFiles = [...files].filter(f => f.type.startsWith('video/') || videoExts.test(f.name));
+  const videoFiles = [...files].filter(isVideoFile);
   if (videoFiles.length === 0) {
     toast('No video files found in drop', 'warn');
     return;
@@ -348,6 +386,264 @@ function handleDrop(files) {
     addVideoItem({ type: 'file', file, name: file.name });
   }
   toast('Added ' + videoFiles.length + ' video(s)', 'ok');
+}
+
+// Handles a drop anywhere on the page.  Dropping a folder starts random
+// folder mode; dropping files adds them (with persistent handles when the
+// browser offers them, so they survive in presets).
+async function handleDropEvent(e) {
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  const files = [...(dt.files || [])];
+  const items = [...(dt.items || [])].filter(i => i.kind === 'file');
+
+  // getAsFileSystemHandle must be called synchronously inside the event
+  let handles = [];
+  if (items.length && typeof items[0].getAsFileSystemHandle === 'function') {
+    const pending = items.map(i => i.getAsFileSystemHandle().catch(() => null));
+    handles = await Promise.all(pending);
+  }
+
+  const dir = handles.find(h => h && h.kind === 'directory');
+  if (dir) { await openFolderHandle(dir); return; }
+
+  const fileHandles = handles.filter(h => h && h.kind === 'file');
+  if (fileHandles.length === 0 || fileHandles.length !== files.length) {
+    if (files.length) handleDrop(files);
+    return;
+  }
+
+  let added = 0;
+  for (const handle of fileHandles) {
+    try {
+      const file = await handle.getFile();
+      if (!isVideoFile(file)) continue;
+      const handleKey = uid();
+      await dbPut('fileHandles', { key: handleKey, handle }).catch(() => {});
+      addVideoItem({ type: 'file', file, handleKey, name: file.name });
+      added++;
+    } catch {}
+  }
+  if (added) toast('Added ' + added + ' video(s)', 'ok');
+  else toast('No video files found in drop', 'warn');
+}
+
+// -- Random folder mode -----------------------------------------------
+//
+// Pick a folder; the stage is filled with as many random videos from it as
+// the current layout has slots.  When a video ends (or can't be played) it
+// is swapped for another random one.  Videos are dealt from a shuffled
+// deck, so nothing repeats until the whole folder has been shown.
+
+async function collectFolderEntries(dirHandle, recursive, out = [], prefix = '') {
+  for await (const entry of dirHandle.values()) {
+    if (entry.kind === 'file') {
+      if (VIDEO_EXT_RE.test(entry.name)) {
+        out.push({ name: entry.name, path: prefix + entry.name, getFile: () => entry.getFile() });
+      }
+    } else if (recursive && entry.kind === 'directory') {
+      try { await collectFolderEntries(entry, true, out, prefix + entry.name + '/'); } catch {}
+    }
+  }
+  return out;
+}
+
+async function pickFolder() {
+  if (!hasDirPicker) { dom.folderInput.click(); return; }
+  try {
+    const dirHandle = await window.showDirectoryPicker({ id: 'multivideo-folder', mode: 'read' });
+    await openFolderHandle(dirHandle);
+  } catch (err) {
+    if (err.name !== 'AbortError') toast('Folder picker error: ' + err.message, 'err');
+  }
+}
+
+async function openFolderHandle(dirHandle, recursive = dom.folderRecursive.checked) {
+  toast('Scanning ' + dirHandle.name + '\u2026', 'info', 1500);
+  let pool;
+  try {
+    pool = await collectFolderEntries(dirHandle, recursive);
+  } catch (err) {
+    toast('Could not read folder: ' + err.message, 'err');
+    return false;
+  }
+  dbPut('fileHandles', { key: 'lastFolder', handle: dirHandle, name: dirHandle.name, recursive }).catch(() => {});
+  return startFolderMode({ name: dirHandle.name, pool, dirHandle, recursive });
+}
+
+// Fallback for browsers without showDirectoryPicker (<input webkitdirectory>)
+function openFolderFromInput(fileList) {
+  const recursive = dom.folderRecursive.checked;
+  const files = [...fileList].filter(f => {
+    if (!isVideoFile(f)) return false;
+    const depth = (f.webkitRelativePath || '').split('/').length;
+    return recursive || depth <= 2;
+  });
+  const first = fileList[0];
+  const name = first && first.webkitRelativePath ? first.webkitRelativePath.split('/')[0] : 'Folder';
+  const pool = files.map(f => ({ name: f.name, path: f.webkitRelativePath || f.name, getFile: async () => f }));
+  startFolderMode({ name, pool, dirHandle: null, recursive });
+}
+
+async function startFolderMode({ name, pool, dirHandle, recursive }) {
+  if (pool.length === 0) {
+    toast('No video files found in "' + name + '"', 'warn', 4000);
+    return false;
+  }
+  removeFolderItems();
+  state.folder = { name, pool, dirHandle, recursive, deck: [], bad: new Set() };
+  renderFolderStatus();
+  toast(name + ': ' + pool.length + ' video(s) found', 'ok');
+  await queueFolderSync();
+  return true;
+}
+
+function removeFolderItems() {
+  const keep = [];
+  for (const item of state.videos) {
+    if (item.fromFolder) disposeVideoItem(item);
+    else keep.push(item);
+  }
+  state.videos = keep;
+  state.rotationOffset = 0;
+}
+
+function stopFolderMode() {
+  if (!state.folder) return;
+  state.folder = null;
+  removeFolderItems();
+  renderFolderStatus();
+  updateUI();
+}
+
+function renderFolderStatus() {
+  const f = state.folder;
+  dom.folderActions.hidden = !f;
+  if (f) {
+    const bad = f.bad.size ? ' (' + f.bad.size + ' unplayable skipped)' : '';
+    dom.folderStatus.textContent = '\uD83D\uDCC1 ' + f.name + ' \u2014 ' + f.pool.length + ' video(s)' + bad;
+    dom.folderResumeBtn.hidden = true;
+  } else {
+    dom.folderStatus.textContent = '';
+  }
+}
+
+// Deal the next entry from the shuffled deck, reshuffling when it runs out
+function drawFolderEntry(f) {
+  for (let pass = 0; pass < 2; pass++) {
+    const showing = new Set(state.videos.filter(v => v.fromFolder).map(v => v.folderEntry));
+    f.deck = f.deck.filter(e => !f.bad.has(e));
+    if (f.deck.length) {
+      // Prefer a video that isn't already on screen
+      let i = f.deck.length - 1;
+      while (i >= 0 && showing.has(f.deck[i])) i--;
+      if (i < 0) i = f.deck.length - 1;
+      return f.deck.splice(i, 1)[0];
+    }
+    const usable = f.pool.filter(e => !f.bad.has(e));
+    if (usable.length === 0) return null;
+    const fresh = usable.filter(e => !showing.has(e));
+    f.deck = shuffle(fresh.length ? fresh : usable);
+  }
+  return null;
+}
+
+async function nextFolderSpec(f, initialMuted = true) {
+  for (let attempts = 0; attempts <= f.pool.length; attempts++) {
+    const entry = drawFolderEntry(f);
+    if (!entry) return null;
+    try {
+      const file = await entry.getFile();
+      return { type: 'file', file, name: entry.name, fromFolder: true, folderEntry: entry, initialMuted };
+    } catch {
+      f.bad.add(entry);   // deleted / unreadable
+    }
+  }
+  return null;
+}
+
+// All folder mutations run one at a time through this chain, because
+// reading files is async and "ended" events can arrive in bursts.
+let _folderChain = Promise.resolve();
+function folderTask(fn) {
+  _folderChain = _folderChain.then(fn).catch(err => console.error('folder mode:', err));
+  return _folderChain;
+}
+
+function queueFolderSync() {
+  return folderTask(async () => {
+    const f = state.folder;
+    if (!f) return;
+    const slots = LAYOUTS[state.layoutIndex].slots;
+    const manual = state.videos.filter(v => !v.fromFolder).length;
+    const target = Math.max(0, slots - manual);
+
+    const folderItems = state.videos.filter(v => v.fromFolder);
+    while (folderItems.length > target) {
+      const extra = folderItems.pop();
+      disposeVideoItem(extra);
+      state.videos.splice(state.videos.indexOf(extra), 1);
+    }
+
+    let need = target - folderItems.length;
+    while (need > 0) {
+      const spec = await nextFolderSpec(f);
+      if (state.folder !== f) return;
+      if (!spec) break;
+      state.videos.push(makeVideoItem(spec));
+      need--;
+    }
+    if (state.rotationOffset >= state.videos.length) state.rotationOffset = 0;
+    renderFolderStatus();
+    updateUI();
+    if (target > 0 && need === target && f.pool.every(e => f.bad.has(e))) {
+      toast('None of the videos in "' + f.name + '" can be played by this browser', 'warn', 6000);
+    }
+  });
+}
+
+// Swap one folder video for a fresh random one, keeping its slot
+function replaceFolderItem(id, markBad = false) {
+  return folderTask(async () => {
+    const f = state.folder;
+    const old = state.videos.find(v => v.id === id);
+    if (!f || !old || !old.fromFolder) return;
+    if (markBad) f.bad.add(old.folderEntry);
+
+    const oldPlayer = state.players.get(id);
+    const muted = oldPlayer && oldPlayer.element ? oldPlayer.element.muted !== false : true;
+    const spec = await nextFolderSpec(f, muted);
+
+    const idx = state.videos.findIndex(v => v.id === id);
+    if (state.folder !== f || idx < 0) return;
+    disposeVideoItem(old);
+    if (spec) state.videos[idx] = makeVideoItem(spec);
+    else state.videos.splice(idx, 1);
+    if (state.rotationOffset >= state.videos.length) state.rotationOffset = 0;
+    renderFolderStatus();
+    updateUI();
+  });
+}
+
+function reshuffleFolder() {
+  if (!state.folder) return;
+  removeFolderItems();
+  state.folder.deck = [];
+  queueFolderSync();
+}
+
+async function resumeLastFolder() {
+  const record = await dbGet('fileHandles', 'lastFolder').catch(() => null);
+  if (!record || !record.handle) return;
+  try {
+    let perm = await record.handle.queryPermission({ mode: 'read' });
+    if (perm !== 'granted') perm = await record.handle.requestPermission({ mode: 'read' });
+    if (perm !== 'granted') { toast('Permission to read the folder was not granted', 'warn'); return; }
+    dom.folderRecursive.checked = record.recursive !== false;
+    await openFolderHandle(record.handle, record.recursive !== false);
+  } catch (err) {
+    toast('Could not reopen folder: ' + err.message, 'err');
+  }
 }
 
 // -- SDK loaders ------------------------------------------------------
@@ -384,19 +680,26 @@ function getOrCreatePlayer(videoItem) {
       const video = document.createElement('video');
       video.src = videoItem.objectUrl || videoItem.url || videoItem.originalUrl;
       video.autoplay = true;
-      video.muted = true;
-      video.loop = true;
+      video.muted = videoItem.initialMuted !== false;
+      video.loop = !videoItem.fromFolder;
       video.playsInline = true;
       video.preload = 'auto';
       const fileStartTime = videoItem.startTime || 0;
       if (fileStartTime > 0) {
         video.addEventListener('loadedmetadata', () => { video.currentTime = fileStartTime; }, { once: true });
       }
-      video.addEventListener('error', () => {
-        const isWmv = /\.wmv$/i.test(videoItem.name || '');
-        const hint = isWmv ? ' (Chrome does not support WMV — try converting to MP4)' : ' (unsupported format or codec)';
-        toast('Cannot play: ' + videoItem.name + hint, 'warn', 6000);
-      });
+      if (videoItem.fromFolder) {
+        // Random folder mode: swap in a new video when this one finishes,
+        // and silently skip files the browser can't decode.
+        video.addEventListener('ended', () => replaceFolderItem(videoItem.id), { once: true });
+        video.addEventListener('error', () => replaceFolderItem(videoItem.id, true), { once: true });
+      } else {
+        video.addEventListener('error', () => {
+          const isWmv = /\.wmv$/i.test(videoItem.name || '');
+          const hint = isWmv ? ' (Chrome does not support WMV \u2014 try converting to MP4)' : ' (unsupported format or codec)';
+          toast('Cannot play: ' + videoItem.name + hint, 'warn', 6000);
+        });
+      }
       player = {
         play()    { video.play().catch(() => {}); },
         pause()   { video.pause(); },
@@ -775,6 +1078,14 @@ function renderStage() {
       };
       footer.appendChild(ppBtn);
 
+      if (item.fromFolder) {
+        const nextBtn = document.createElement('button');
+        nextBtn.textContent = '\u23ED Next';
+        nextBtn.title = 'Swap for another random video';
+        nextBtn.onclick = () => replaceFolderItem(item.id);
+        footer.appendChild(nextBtn);
+      }
+
       overlay.appendChild(header);
       overlay.appendChild(footer);
       slot.appendChild(overlay);
@@ -836,6 +1147,7 @@ function setLayout(index) {
   dom.layoutSelect.value = state.layoutIndex;
   state.rotationOffset = 0;
   renderStage();
+  if (state.folder) queueFolderSync();   // more / fewer slots to fill
   if (state.autoCycle.enabled) startAutoCycle();
 }
 
@@ -911,7 +1223,7 @@ async function savePreset(name) {
     createdAt: new Date().toISOString(),
     layoutIndex: state.layoutIndex,
     autoCycle: { ...state.autoCycle },
-    items: state.videos.map(v => {
+    items: state.videos.filter(v => !v.fromFolder).map(v => {
       const base = { type: v.type, name: v.name, startTime: v.startTime || 0 };
       if (v.type === 'file')       { base.handleKey = v.handleKey; base.fileName = v.name; }
       if (v.type === 'youtube')    { base.videoId = v.videoId; base.originalUrl = v.originalUrl; }
@@ -920,6 +1232,14 @@ async function savePreset(name) {
       return base;
     }),
   };
+
+  if (state.folder) {
+    preset.folder = { name: state.folder.name, recursive: state.folder.recursive };
+    if (state.folder.dirHandle) {
+      preset.folder.handleKey = uid();
+      await dbPut('fileHandles', { key: preset.folder.handleKey, handle: state.folder.dirHandle }).catch(() => {});
+    }
+  }
 
   await dbPut('presets', preset);
   toast('Saved preset: ' + name, 'ok');
@@ -978,6 +1298,23 @@ async function loadPreset(id) {
     toast(filesMissing + ' local file(s) need re-adding (permission expired)', 'warn', 5000);
   }
 
+  // Restore random-folder mode
+  if (preset.folder) {
+    let restored = false;
+    const record = preset.folder.handleKey ? await dbGet('fileHandles', preset.folder.handleKey).catch(() => null) : null;
+    if (record && record.handle) {
+      try {
+        let perm = await record.handle.queryPermission({ mode: 'read' });
+        if (perm !== 'granted') perm = await record.handle.requestPermission({ mode: 'read' });
+        if (perm === 'granted') {
+          dom.folderRecursive.checked = preset.folder.recursive !== false;
+          restored = await openFolderHandle(record.handle, preset.folder.recursive !== false);
+        }
+      } catch {}
+    }
+    if (!restored) toast('Choose the folder "' + preset.folder.name + '" again to resume random mode', 'warn', 6000);
+  }
+
   // Apply layout after items are loaded
   renderStage();
   if (state.autoCycle.enabled) startAutoCycle();
@@ -997,6 +1334,7 @@ async function exportAllPresets() {
   const exportData = presets.map(p => ({
     ...p,
     items: p.items.map(i => { const c = { ...i }; delete c.handleKey; return c; }),
+    ...(p.folder ? { folder: { name: p.folder.name, recursive: p.folder.recursive } } : {}),
   }));
 
   const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
@@ -1129,6 +1467,11 @@ function handleKeydown(e) {
       e.preventDefault();
       toggleSidebar();
       break;
+    case 'r':
+      if (e.ctrlKey || e.metaKey || !state.folder) break;
+      e.preventDefault();
+      reshuffleFolder();
+      break;
     case 'escape':
       if (state.isFullscreen) document.exitFullscreen();
       break;
@@ -1203,18 +1546,35 @@ function init() {
     dom.dropZone.classList.add('drag-active');
   });
   dom.dropZone.addEventListener('dragleave', () => dom.dropZone.classList.remove('drag-active'));
-  dom.dropZone.addEventListener('drop', e => {
-    e.preventDefault();
-    dom.dropZone.classList.remove('drag-active');
-    if (e.dataTransfer?.files?.length) handleDrop(e.dataTransfer.files);
-  });
+  dom.dropZone.addEventListener('drop', () => dom.dropZone.classList.remove('drag-active'));
 
-  // Also accept drops anywhere on the page
+  // One drop handler for the whole page.  (There used to be a second one
+  // on the drop zone as well, so a drop there bubbled up and every file
+  // was added twice.)
   document.body.addEventListener('dragover', e => e.preventDefault());
   document.body.addEventListener('drop', e => {
     e.preventDefault();
-    if (e.dataTransfer?.files?.length) handleDrop(e.dataTransfer.files);
+    handleDropEvent(e);
   });
+
+  // -- Random folder mode ---------------------------------------------
+
+  dom.pickFolderBtn.addEventListener('click', pickFolder);
+  dom.folderInput.addEventListener('change', () => {
+    if (dom.folderInput.files.length) openFolderFromInput(dom.folderInput.files);
+    dom.folderInput.value = '';
+  });
+  dom.folderShuffleBtn.addEventListener('click', reshuffleFolder);
+  dom.folderStopBtn.addEventListener('click', stopFolderMode);
+  dom.folderResumeBtn.addEventListener('click', resumeLastFolder);
+  if (hasDirPicker) {
+    dbGet('fileHandles', 'lastFolder').then(record => {
+      if (record && record.handle && !state.folder) {
+        dom.folderResumeBtn.textContent = '\u21BA Reopen "' + (record.name || record.handle.name) + '"';
+        dom.folderResumeBtn.hidden = false;
+      }
+    }).catch(() => {});
+  }
 
   // -- Keyboard -------------------------------------------------------
 
@@ -1226,7 +1586,10 @@ function init() {
   updateUI();
 
   if (!hasFSA) {
-    toast('Tip: serve via localhost for persistent file presets', 'warn', 5000);
+    toast('This browser cannot remember local files between sessions (use Chrome or Edge)', 'warn', 5000);
+  }
+  if (location.protocol === 'file:') {
+    dom.urlInput.placeholder = 'YouTube / Twitch need http:// (see README)';
   }
 }
 

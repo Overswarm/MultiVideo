@@ -675,3 +675,9 @@ input[type="checkbox"] {
   from { opacity: 0; transform: translateX(10px); }
   to   { opacity: 1; transform: translateX(0); }
 }
+
+/* ---------- Random folder mode ---------- */
+.folder-opt { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.folder-status { margin: 8px 0 0; color: var(--text); word-break: break-word; }
+.folder-status:empty { display: none; }
+[hidden] { display: none !important; }
